@@ -10,7 +10,6 @@ from esphome.const import (
     DEVICE_CLASS_CARBON_DIOXIDE,
     DEVICE_CLASS_HUMIDITY,
     DEVICE_CLASS_TEMPERATURE,
-    DEVICE_CLASS_FREQUENCY,
     STATE_CLASS_MEASUREMENT,
     ENTITY_CATEGORY_DIAGNOSTIC,
     UNIT_HOUR,
@@ -157,14 +156,12 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_FAN_SETPOINT): sensor.sensor_schema(
                 unit_of_measurement=UNIT_RPM,
                 accuracy_decimals=0,
-                device_class=DEVICE_CLASS_FREQUENCY,
                 state_class=STATE_CLASS_MEASUREMENT,
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             ),
             cv.Optional(CONF_FAN_SPEED): sensor.sensor_schema(
                 unit_of_measurement=UNIT_RPM,
                 accuracy_decimals=0,
-                device_class=DEVICE_CLASS_FREQUENCY,
                 state_class=STATE_CLASS_MEASUREMENT,
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             ),
