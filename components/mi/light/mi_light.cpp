@@ -87,9 +87,9 @@ void MiLight::setup_state(light::LightState *state) {
   state_ = state;
 
 #ifdef USE_DEVICES
-  parent_->add_child(state_->get_object_id_hash(), state_->get_device_id(), bulbId);
+  parent_->add_child(state_->get_entity_key(), state_->get_device_id(), bulbId);
 #else
-  parent_->add_child(state_->get_object_id_hash(), 0, bulbId);
+  parent_->add_child(state_->get_entity_key(), 0, bulbId);
 #endif
 
 }
