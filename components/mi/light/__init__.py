@@ -162,15 +162,10 @@ async def to_code(config):
     output_var = cg.new_Pvariable(config[CONF_OUTPUT_ID])
     await cg.register_component(output_var, config)
     
-    light_var = cg.new_Pvariable(config[CONF_ID], output_var)
-
     global OUTPUT_NAME
-    OUTPUT_NAME = light_var
-    
-    cg.add(cg.App.register_light(light_var))
-    CORE.register_platform_component("light", light_var)
-    await cg.register_component(light_var, config)
-    await light.setup_light_core_(light_var, config, output_var)
+    OUTPUT_NAME = config[CONF_ID]
+
+    await light.register_light(output_var, config)
 
     parent = await cg.get_variable(config[CONF_MI_ID])
     cg.add(output_var.set_mi_parent(parent))
