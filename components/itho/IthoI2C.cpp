@@ -1,5 +1,9 @@
-#include <driver/i2c.h>
+#include <cstring>
 #include <driver/gpio.h>
+#include <esp_attr.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
@@ -12,6 +16,38 @@ namespace esphome
   {
     static const char *const TAG = "itho.i2c";
 
+    namespace
+    {
+      struct SlaveRxContext
+      {
+        uint8_t *buf;
+        size_t capacity;
+        volatile size_t len;
+        SemaphoreHandle_t sem;
+      };
+
+      bool IRAM_ATTR on_slave_receive(i2c_slave_dev_handle_t /*i2c_slave*/,
+                                      const i2c_slave_rx_done_event_data_t *evt_data,
+                                      void *arg)
+      {
+        auto *ctx = static_cast<SlaveRxContext *>(arg);
+        if (evt_data != nullptr && evt_data->buffer != nullptr && evt_data->length > 0)
+        {
+          size_t current = ctx->len;
+          size_t space = (current < ctx->capacity) ? (ctx->capacity - current) : 0;
+          size_t copy_len = evt_data->length < space ? evt_data->length : space;
+          if (copy_len > 0)
+          {
+            memcpy(ctx->buf + current, evt_data->buffer, copy_len);
+            ctx->len = current + copy_len;
+          }
+        }
+        BaseType_t high_task_wakeup = pdFALSE;
+        xSemaphoreGiveFromISR(ctx->sem, &high_task_wakeup);
+        return high_task_wakeup == pdTRUE;
+      }
+    } // namespace
+
     IthoI2C::IthoI2C(SystemConfig *systemConfig) : systemConfig(systemConfig) {}
 
     bool IthoI2C::i2c_wait_for_idle()
@@ -23,7 +59,7 @@ namespace esphome
         {
           return true;
         }
-        vTaskDelay(10 / portTICK_PERIOD_MS);
+        vTaskDelay(pdMS_TO_TICKS(10));
       }
 
       const int result = i2c_clear_bus();
@@ -88,30 +124,19 @@ namespace esphome
       {
         return false;
       }
-      
-      #ifdef ESPRESSIF32_3_5_0
-        i2c_config_t conf = {I2C_MODE_MASTER, (gpio_num_t)systemConfig->getI2C_SDA_Pin(), I2C_MASTER_SDA_PULLUP, (gpio_num_t)systemConfig->getI2C_SCL_Pin(), I2C_MASTER_SCL_PULLUP, {.master = {I2C_MASTER_FREQ_HZ}}};
-      #else
-        i2c_config_t conf = {
-            .mode = I2C_MODE_MASTER,
-            .sda_io_num = (gpio_num_t)systemConfig->getI2C_SDA_Pin(),
-            .scl_io_num = (gpio_num_t)systemConfig->getI2C_SCL_Pin(),
-            .sda_pullup_en = I2C_MASTER_SDA_PULLUP,
-            .scl_pullup_en = I2C_MASTER_SCL_PULLUP,
-            .master = {
-                .clk_speed = I2C_MASTER_FREQ_HZ,
-            },
-            .clk_flags = I2C_SCLK_SRC_FLAG_FOR_NOMAL, // optional
-        };
-      #endif
-      
-      esp_err_t rc = i2c_param_config(I2C_MASTER_NUM, &conf);
-      if (rc == ESP_OK)
-      {
-        rc = i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
-      }
+
+      i2c_master_bus_config_t bus_cfg = {};
+      bus_cfg.i2c_port = -1;
+      bus_cfg.sda_io_num = (gpio_num_t)systemConfig->getI2C_SDA_Pin();
+      bus_cfg.scl_io_num = (gpio_num_t)systemConfig->getI2C_SCL_Pin();
+      bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+      bus_cfg.glitch_ignore_cnt = 7;
+      bus_cfg.flags.enable_internal_pullup = false;
+
+      esp_err_t rc = i2c_new_master_bus(&bus_cfg, &this->master_bus_);
       if (rc != ESP_OK)
       {
+        this->master_bus_ = nullptr;
         ESP_LOGE(TAG, "I2C master init failed: %s", esp_err_to_name(rc));
         return false;
       }
@@ -120,7 +145,11 @@ namespace esphome
 
     void IthoI2C::i2c_master_deinit()
     {
-      i2c_driver_delete(I2C_MASTER_NUM);
+      if (this->master_bus_ != nullptr)
+      {
+        i2c_del_master_bus(this->master_bus_);
+        this->master_bus_ = nullptr;
+      }
     }
 
     bool IthoI2C::i2c_slave_init()
@@ -129,66 +158,45 @@ namespace esphome
       {
         return false;
       }
-      
-      #ifdef ESPRESSIF32_3_5_0
-        i2c_config_t conf_slave = {I2C_MODE_SLAVE, slave_sda_pin, I2C_SLAVE_SDA_PULLUP, slave_scl_pin, I2C_SLAVE_SCL_PULLUP, {.slave = {0, I2C_SLAVE_ADDRESS}}};
-      #else
-        i2c_config_t conf_slave = {
-            .mode = I2C_MODE_SLAVE,
-            .sda_io_num = (gpio_num_t)systemConfig->getI2C_SDA_Pin(),
-            .scl_io_num = (gpio_num_t)systemConfig->getI2C_SCL_Pin(),
-            .sda_pullup_en = I2C_SLAVE_SDA_PULLUP,
-            .scl_pullup_en = I2C_SLAVE_SCL_PULLUP,
-            .slave = {
-                .addr_10bit_en = 0,
-                .slave_addr = I2C_SLAVE_ADDRESS,
-                .maximum_speed = 400000UL,
-            },
-            .clk_flags = I2C_SCLK_SRC_FLAG_FOR_NOMAL, // optional
-        };
-      #endif
-      
-      esp_err_t rc = i2c_param_config(I2C_SLAVE_NUM, &conf_slave);
-      if (rc == ESP_OK)
-      {
-        rc = i2c_driver_install(I2C_SLAVE_NUM, conf_slave.mode, I2C_SLAVE_RX_BUF_LEN, 0, 0);
-      }
+
+      i2c_slave_config_t slave_cfg = {};
+      slave_cfg.i2c_port = -1;
+      slave_cfg.sda_io_num = (gpio_num_t)systemConfig->getI2C_SDA_Pin();
+      slave_cfg.scl_io_num = (gpio_num_t)systemConfig->getI2C_SCL_Pin();
+      slave_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+      slave_cfg.send_buf_depth = I2C_SLAVE_TX_BUF_LEN;
+      slave_cfg.receive_buf_depth = I2C_SLAVE_RX_BUF_LEN;
+      slave_cfg.slave_addr = I2C_SLAVE_ADDRESS;
+      slave_cfg.addr_bit_len = I2C_ADDR_BIT_LEN_7;
+      slave_cfg.flags.enable_internal_pullup = false;
+
+      esp_err_t rc = i2c_new_slave_device(&slave_cfg, &this->slave_dev_);
       if (rc != ESP_OK)
       {
+        this->slave_dev_ = nullptr;
         ESP_LOGE(TAG, "I2C slave init failed: %s", esp_err_to_name(rc));
         return false;
       }
-
-      i2c_set_timeout(I2C_SLAVE_NUM, 0xFFFFF);
       return true;
     }
 
-
     void IthoI2C::i2c_slave_deinit()
     {
-      i2c_driver_delete(I2C_SLAVE_NUM);
+      if (this->slave_dev_ != nullptr)
+      {
+        i2c_del_slave_device(this->slave_dev_);
+        this->slave_dev_ = nullptr;
+      }
     }
 
     esp_err_t IthoI2C::i2c_master_send(const char *buf, uint32_t len)
     {
-      if (!i2c_master_init())
+      if (buf == nullptr || len < 2)
       {
-        return ESP_ERR_INVALID_STATE;
+        return ESP_ERR_INVALID_ARG;
       }
-
-      esp_err_t rc;
-      i2c_set_timeout(I2C_MASTER_NUM, 0xFFFFF);
-
-      i2c_cmd_handle_t link = i2c_cmd_link_create();
-      i2c_master_start(link);
-      i2c_master_write(link, (uint8_t *)buf, len, true);
-      i2c_master_stop(link);
-      rc = i2c_master_cmd_begin(I2C_MASTER_NUM, link, 200);
-      i2c_cmd_link_delete(link);
-
-      i2c_master_deinit();
-
-      return rc;
+      const uint8_t addr = static_cast<uint8_t>(buf[0]) >> 1;
+      return i2c_master_send_command(addr, reinterpret_cast<const uint8_t *>(buf + 1), len - 1);
     }
 
     esp_err_t IthoI2C::i2c_master_send_command(uint8_t addr, const uint8_t *cmd, uint32_t len)
@@ -198,19 +206,21 @@ namespace esphome
         return ESP_ERR_INVALID_STATE;
       }
 
-      esp_err_t rc;
-      i2c_set_timeout(I2C_MASTER_NUM, 0xFFFFF);
+      i2c_device_config_t dev_cfg = {};
+      dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+      dev_cfg.device_address = addr;
+      dev_cfg.scl_speed_hz = I2C_MASTER_FREQ_HZ;
+      dev_cfg.scl_wait_us = I2C_MASTER_SCL_WAIT_US;
 
-      i2c_cmd_handle_t link = i2c_cmd_link_create();
-      i2c_master_start(link);
-      i2c_master_write_byte(link, (addr << 1) | WRITE_BIT, ACK_CHECK_EN);
-      i2c_master_write(link, (uint8_t *)cmd, len, true);
-      i2c_master_stop(link);
-      rc = i2c_master_cmd_begin(I2C_MASTER_NUM, link, 200);
-      i2c_cmd_link_delete(link);
+      i2c_master_dev_handle_t dev = nullptr;
+      esp_err_t rc = i2c_master_bus_add_device(this->master_bus_, &dev_cfg, &dev);
+      if (rc == ESP_OK)
+      {
+        rc = i2c_master_transmit(dev, cmd, len, 200);
+        i2c_master_bus_rm_device(dev);
+      }
 
       i2c_master_deinit();
-
       return rc;
     }
 
@@ -221,23 +231,21 @@ namespace esphome
         return ESP_ERR_INVALID_STATE;
       }
 
-      esp_err_t rc;
-      i2c_set_timeout(I2C_MASTER_NUM, 0xFFFFF);
+      i2c_device_config_t dev_cfg = {};
+      dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+      dev_cfg.device_address = addr;
+      dev_cfg.scl_speed_hz = I2C_MASTER_FREQ_HZ;
+      dev_cfg.scl_wait_us = I2C_MASTER_SCL_WAIT_US;
 
-      i2c_cmd_handle_t link = i2c_cmd_link_create();
-      i2c_master_start(link);
-      i2c_master_write_byte(link, (addr << 1) | READ_BIT, ACK_CHECK_EN);
-      if (size > 1)
+      i2c_master_dev_handle_t dev = nullptr;
+      esp_err_t rc = i2c_master_bus_add_device(this->master_bus_, &dev_cfg, &dev);
+      if (rc == ESP_OK)
       {
-        i2c_master_read(link, data_rd, size - 1, (i2c_ack_type_t)ACK_VAL);
+        rc = i2c_master_receive(dev, data_rd, size, 2000);
+        i2c_master_bus_rm_device(dev);
       }
-      i2c_master_read_byte(link, data_rd + size - 1, (i2c_ack_type_t)NACK_VAL);
-      i2c_master_stop(link);
-      rc = i2c_master_cmd_begin(I2C_MASTER_NUM, link, 2000);
-      i2c_cmd_link_delete(link);
 
       i2c_master_deinit();
-
       return rc;
     }
 
@@ -249,29 +257,37 @@ namespace esphome
       }
 
       uint8_t i2cbuf[I2C_SLAVE_RX_BUF_LEN];
-      size_t buflen;
-
       i2cbuf[0] = I2C_SLAVE_ADDRESS << 1;
-      buflen = 1;
 
-      while (1)
+      StaticSemaphore_t sem_buf;
+      SemaphoreHandle_t sem = xSemaphoreCreateBinaryStatic(&sem_buf);
+      SlaveRxContext ctx = {i2cbuf, sizeof(i2cbuf), 1, sem};
+
+      i2c_slave_event_callbacks_t cbs = {};
+      cbs.on_receive = on_slave_receive;
+
+      esp_err_t rc = i2c_slave_register_event_callbacks(this->slave_dev_, &cbs, &ctx);
+      if (rc != ESP_OK)
       {
-        int len1 = i2c_slave_read_buffer(I2C_SLAVE_NUM, i2cbuf + buflen, sizeof(i2cbuf) - buflen, 50);
-        if (len1 <= 0)
-          break;
-        buflen += len1;
+        ESP_LOGE(TAG, "I2C slave callback registration failed: %s", esp_err_to_name(rc));
+        i2c_slave_deinit();
+        return 0;
       }
+
+      while (xSemaphoreTake(sem, pdMS_TO_TICKS(50)) == pdTRUE)
+      {
+      }
+
+      // Remove the slave device before reading ctx.len so the ISR cannot fire anymore.
+      i2c_slave_deinit();
+
+      const size_t buflen = ctx.len;
       if (buflen > 1)
       {
-        for (uint16_t i = 0; i < buflen; i++)
-        {
-          i2c_receive_buf[i] = i2cbuf[i];
-        }
+        memcpy(i2c_receive_buf, i2cbuf, buflen);
       }
-      i2c_slave_deinit();
       return buflen;
     }
 
   }
 }
-

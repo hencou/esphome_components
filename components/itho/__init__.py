@@ -63,7 +63,7 @@ async def to_code(config):
     cg.add_library("Ticker", None)
 
   if core.CORE.is_esp32 and include_builtin_idf_component is not None:
-    include_builtin_idf_component("driver")
+    include_builtin_idf_component("esp_driver_i2c")
 
   if CONF_SYSSHT30_VALUE in config:
     cg.add(var.setSysSHT30(config[CONF_SYSSHT30_VALUE]))
